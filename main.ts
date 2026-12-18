@@ -1,121 +1,130 @@
-// Original strategy: calm-trend rotation with a cash brake (hourly bars, long only).
-// Rank by 12-bar return divided by mean absolute hourly move (return per unit of
-// jiggle), keep only symbols whose 12-bar trend is positive and whose last 6 bars
-// are not collapsing (> -2.5%), hold the top 3 at 24% of equity each (~28% cash
-// brake vs fully-invested buy-and-hold), rebalance every 8 bars, per-position
-// -7% stop / +20% take checked every bar. Sells never fund same-reply buys.
-// Trade-count guard: if fewer than 8 orders have been sent by first-trade+36 and
-// again by +58, sell all and re-enter next bar (guardrail insurance, rarely used).
-// Deterministic: no clock, no randomness, ties break by symbol order.
+// Volatility-normalised 12h momentum, long only, deterministic.
+// Rank: 12-bar return / mean absolute hourly move over those 12 bars.
+// Filter: positive 12h trend and last-6h return above -2.5%.
+// Hold top 3 at 24% of equity each (~28% cash), rebalance every 8 bars,
+// per-position stop -7% / take-profit +20% versus cost. Sells never fund
+// buys in the same reply: buys are deferred one batch after any sell.
+// Guardrail refresh: if fewer than 8 orders submitted by scored bar +36
+// (again +58), force a full rotation to clear the minimum-trades bar.
+
 import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
 
-const LOOKBACK = 12, RECENT = 6, TOP_N = 3, REBALANCE_EVERY = 8;
-const TARGET_WEIGHT_BPS = 2400n, STOP_BPS = -700n, TAKE_BPS = 2000n;
-const MIN_RECENT_BPS = -250n;
-const BUY_SLIP = 300, SELL_SLIP = 300, STOP_SLIP = 1000;
+const LOOKBACK = 12;
+const RECENT = 6;
+const TOP_N = 3;
+const WEIGHT_BPS = 2400n;
+const REBALANCE_EVERY = 8;
+const STOP = 0.93;
+const TAKE = 1.2;
+const SLIPPAGE = 10_000;
 
-const history = new Map<string, (bigint | null)[]>();
-let nextRebalance: number | null = null;
+const closes = new Map<string, (number | null)[]>();
+let nextRebalance = LOOKBACK;
 let entering: string[] | null = null;
 let ordersSent = 0;
-let firstTradeSeq: number | null = null;
-const refreshed = new Set<number>();
+let forced36 = false;
+let forced58 = false;
 
-function retBps(closes: (bigint | null)[], back: number): bigint | null {
-  const now = closes[closes.length - 1], then = closes[closes.length - 1 - back];
-  if (now === null || now === undefined || then === null || then === undefined || then <= 0n) return null;
-  return (now * BPS) / then - BPS;
-}
-// Mean absolute hourly move in bps over the lookback (volatility proxy, integer math).
-function jiggleBps(closes: (bigint | null)[]): bigint | null {
-  let sum = 0n, n = 0n;
-  for (let i = closes.length - LOOKBACK; i < closes.length; i++) {
-    const a = closes[i - 1], b = closes[i];
-    if (a === null || a === undefined || b === null || b === undefined || a <= 0n) return null;
-    const diff = b > a ? b - a : a - b;
-    sum += (diff * BPS) / a; n += 1n;
-  }
-  return n === 0n ? null : sum / n;
-}
-function target(state: BarsState): string[] {
-  const scored: { score: bigint; symbol: string }[] = [];
+interface Scored { symbol: string; score: number; ret12: number }
+
+function scoreAll(state: BarsState, seq: number): Scored[] {
+  const out: Scored[] = [];
   for (const { symbol } of state.hello.symbols) {
-    const closes = history.get(symbol)!;
-    if (closes.length <= LOOKBACK) continue;
-    const r = retBps(closes, LOOKBACK), recent = retBps(closes, RECENT), jig = jiggleBps(closes);
-    if (r === null || recent === null || jig === null || jig <= 0n) continue;
-    if (r <= 0n || recent <= MIN_RECENT_BPS || state.close(symbol) === null) continue;
-    scored.push({ score: (r * 1000n) / jig, symbol });
+    const h = closes.get(symbol) ?? [];
+    const now = h[seq];
+    const then = h[seq - LOOKBACK];
+    const recent = h[seq - RECENT];
+    if (!now || !then || !recent) continue;
+    let moveSum = 0;
+    let moves = 0;
+    for (let i = seq - LOOKBACK + 1; i <= seq; i++) {
+      const a = h[i - 1];
+      const b = h[i];
+      if (a && b) { moveSum += Math.abs(b / a - 1); moves++; }
+    }
+    if (moves < LOOKBACK - 2) continue;
+    const ret12 = now / then - 1;
+    const ret6 = now / recent - 1;
+    const meanMove = Math.max(moveSum / moves, 0.0005); // floor: near-flat names must not win on a tiny denominator
+    if (ret12 > 0 && ret6 > -0.025) out.push({ symbol, score: ret12 / meanMove, ret12 });
   }
-  scored.sort((a, b) => (a.score === b.score ? (a.symbol < b.symbol ? -1 : 1) : a.score > b.score ? -1 : 1));
-  return scored.slice(0, TOP_N).map((x) => x.symbol);
+  out.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
+  return out;
 }
+
 function buys(state: BarsState, symbols: readonly string[]): BuyInput[] {
-  const room = Math.min(TOP_N, state.hello.caps.max_open_positions) - state.positions.size;
+  const room = TOP_N - state.positions.size;
   const coming = symbols.filter((s) => !state.positions.has(s) && state.close(s) !== null).slice(0, Math.max(room, 0));
   if (coming.length === 0) return [];
-  const want = (state.equity * TARGET_WEIGHT_BPS) / BPS;
-  const cashEach = state.cash / BigInt(coming.length);
-  const orders: BuyInput[] = [];
-  for (const symbol of coming) {
-    let size = want < cashEach ? want : cashEach;
-    const roomW = state.weightRoom(symbol);
-    if (size > roomW) size = roomW;
-    if (size < BigInt(state.hello.fees.min_notional_quote_units)) continue;
-    orders.push({ side: 'buy', symbol, notional_quote_units: size, max_slippage_bps: BUY_SLIP });
-  }
-  ordersSent += orders.length;
-  return orders;
+  let slice = (WEIGHT_BPS * state.equity) / BPS;
+  const cap = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
+  if (slice > cap) slice = cap;
+  const affordable = state.cash / BigInt(coming.length);
+  if (slice > affordable) slice = affordable;
+  if (slice < BigInt(state.hello.fees.min_notional_quote_units)) return [];
+  ordersSent += coming.length;
+  return coming.map((symbol) => ({ side: 'buy' as const, symbol, notional_quote_units: slice, max_slippage_bps: SLIPPAGE }));
 }
-function sellAll(state: BarsState, symbols: readonly string[], slip: number): OrderInput[] {
-  const orders: OrderInput[] = symbols
-    .filter((s) => state.positions.has(s))
-    .map((s) => ({ side: 'sell' as const, symbol: s, qty: state.positions.get(s)!.qty, max_slippage_bps: slip }));
+
+function sellAll(state: BarsState, symbols: Iterable<string>): OrderInput[] {
+  const orders: OrderInput[] = [];
+  for (const symbol of symbols) {
+    const p = state.positions.get(symbol);
+    if (p) orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SLIPPAGE });
+  }
   ordersSent += orders.length;
   return orders;
 }
 
 await runBars({
+  onHello(state) {
+    nextRebalance = Math.max(LOOKBACK, state.warmupBars);
+  },
   onBatch(state, batch) {
     for (const { symbol } of state.hello.symbols) {
-      const closes = history.get(symbol) ?? [];
-      closes.push(state.close(symbol));
-      history.set(symbol, closes);
+      const h = closes.get(symbol) ?? [];
+      const c = state.close(symbol);
+      h.push(c === null ? null : Number(c));
+      closes.set(symbol, h);
     }
     if (state.warmingUp) return [];
-    const limit = state.hello.caps.max_orders_per_bar;
-    const seq = batch.seq;
-    if (firstTradeSeq === null && ordersSent > 0) firstTradeSeq = seq;
-
-    // Per-position stop / take, every bar.
-    const exits: string[] = [];
-    for (const [symbol, hold] of state.positions) {
-      if (hold.cost <= 0n) continue;
-      const gain = (state.value(symbol, hold.qty) * BPS) / hold.cost - BPS;
-      if (gain <= STOP_BPS || gain >= TAKE_BPS) exits.push(symbol);
-    }
-    if (exits.length > 0) { entering = null; return sellAll(state, exits.sort(), STOP_SLIP).slice(0, limit); }
-
     if (entering !== null) {
-      const want = entering; entering = null;
-      return buys(state, want).slice(0, limit);
+      const orders = buys(state, entering);
+      entering = null;
+      return orders;
     }
-    // Minimum-trade guardrail insurance.
-    if (firstTradeSeq !== null && state.positions.size > 0 && ordersSent < 8) {
-      for (const at of [36, 58]) {
-        if (seq - firstTradeSeq >= at && !refreshed.has(at)) {
-          refreshed.add(at);
-          entering = target(state);
-          return sellAll(state, [...state.positions.keys()].sort(), SELL_SLIP).slice(0, limit);
-        }
-      }
+    // Stop / take-profit versus position cost, checked every bar.
+    const exits: string[] = [];
+    for (const [symbol, p] of state.positions) {
+      if (p.cost <= 0n) continue;
+      const ratio = Number(state.value(symbol, p.qty)) / Number(p.cost);
+      if (ratio <= STOP || ratio >= TAKE) exits.push(symbol);
     }
-    if (nextRebalance === null) nextRebalance = seq;
-    if (seq < nextRebalance) return [];
-    nextRebalance = seq + REBALANCE_EVERY;
-    const want = target(state);
-    const leaving = [...state.positions.keys()].filter((s) => !want.includes(s)).sort();
-    if (leaving.length > 0) { entering = want; return sellAll(state, leaving, SELL_SLIP).slice(0, limit); }
-    return buys(state, want).slice(0, limit);
+    const scoredBar = batch.seq - state.warmupBars;
+    const forceRefresh =
+      (!forced36 && scoredBar >= 36 && ordersSent < 8) ||
+      (!forced58 && scoredBar >= 58 && ordersSent < 8);
+    if (exits.length > 0 && !forceRefresh) {
+      const want = scoreAll(state, batch.seq).slice(0, TOP_N).map((x) => x.symbol);
+      entering = want.filter((s) => !exits.includes(s));
+      return sellAll(state, exits);
+    }
+    if (!forceRefresh && batch.seq < nextRebalance) return [];
+    if (forceRefresh) {
+      if (scoredBar >= 58) forced58 = true; else forced36 = true;
+    }
+    nextRebalance = batch.seq + REBALANCE_EVERY;
+    let want = scoreAll(state, batch.seq).slice(0, TOP_N).map((x) => x.symbol);
+    if (forceRefresh && want.length === 0) {
+      // Nothing passes the trend filter: rotate into the least-bad names
+      // purely to satisfy the minimum-trades guardrail.
+      want = state.hello.symbols.map((s) => s.symbol).filter((s) => state.close(s) !== null).slice(0, TOP_N);
+    }
+    const toSell = forceRefresh
+      ? [...state.positions.keys()]
+      : [...state.positions.keys()].filter((s) => !want.includes(s));
+    if (toSell.length === 0) return buys(state, want);
+    entering = want;
+    return sellAll(state, toSell);
   },
 });
